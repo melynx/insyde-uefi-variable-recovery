@@ -28,6 +28,7 @@
 #define RECOVERY_NAME_BYTES 512
 #define NORMAL_COUNT_LIMIT 32
 #define RECOVERY_COUNT_LIMIT 4096
+#define DEFAULT_KEY_MAX_DATA_BYTES (32 * 1024)
 #define EFIVARFS_DEFAULT_PATH "/sys/firmware/efi/efivars"
 
 static bool expose;
@@ -153,6 +154,63 @@ static bool list_contains(struct list_head *variables,
 }
 
 /* The caller holds efivar_lock(). */
+static int retry_default_key_read(const efi_char16_t *name,
+				  const efi_guid_t *guid, u32 *attributes,
+				  unsigned long *data_size)
+{
+	static const struct {
+		const efi_char16_t *name;
+		const char *label;
+	} keys[] = {
+		{ u"PKDefault", "PKDefault" },
+		{ u"KEKDefault", "KEKDefault" },
+		{ u"dbDefault", "dbDefault" },
+		{ u"dbxDefault", "dbxDefault" },
+	};
+	unsigned long buffer_size = *data_size;
+	unsigned long size = buffer_size;
+	u32 read_attributes = 0;
+	efi_status_t status;
+	unsigned int index;
+	void *data;
+
+	for (index = 0; index < ARRAY_SIZE(keys); index++) {
+		if (variable_matches(name, guid, keys[index].name,
+				     &EFI_GLOBAL_VARIABLE_GUID))
+			break;
+	}
+	if (index == ARRAY_SIZE(keys))
+		return 0;
+
+	if (!buffer_size || buffer_size > DEFAULT_KEY_MAX_DATA_BYTES) {
+		pr_warn("insyde_efivarfs_recovery: %s size %lu outside retry bounds\n",
+			keys[index].label, buffer_size);
+		return -EOVERFLOW;
+	}
+
+	data = kmalloc(buffer_size, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	status = efivar_get_variable((efi_char16_t *)name, (efi_guid_t *)guid,
+				     &read_attributes, &size, data);
+	kfree_sensitive(data);
+	if (status != EFI_SUCCESS) {
+		pr_warn("insyde_efivarfs_recovery: %s retry failed: status=0x%lx\n",
+			keys[index].label, status);
+		return -EIO;
+	}
+	if (size > buffer_size)
+		return -EOVERFLOW;
+
+	pr_info("insyde_efivarfs_recovery: %s retry: status=0x%lx attributes=0x%08x size=%lu\n",
+		keys[index].label, status, read_attributes, size);
+	*attributes = read_attributes;
+	*data_size = size;
+	return 0;
+}
+
+/* The caller holds efivar_lock(). */
 static int add_exact_variable(struct list_head *variables,
 			      const efi_char16_t *name,
 			      unsigned long name_size,
@@ -174,6 +232,13 @@ static int add_exact_variable(struct list_head *variables,
 		pr_warn("insyde_efivarfs_recovery: exact size read failed: status=0x%lx\n",
 			status);
 		return -EIO;
+	}
+	if (status == EFI_BUFFER_TOO_SMALL && !attributes) {
+		int error = retry_default_key_read(name, guid, &attributes,
+						   &data_size);
+
+		if (error)
+			return error;
 	}
 	if (!(attributes & EFI_VARIABLE_RUNTIME_ACCESS)) {
 		pr_warn("insyde_efivarfs_recovery: enumerated variable lacks EFI_VARIABLE_RUNTIME_ACCESS\n");
